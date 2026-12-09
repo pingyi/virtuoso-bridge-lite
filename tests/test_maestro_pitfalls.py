@@ -57,8 +57,10 @@ def test_export_output_view_fails_when_no_file_was_written() -> None:
     client = _Client()
     export_output_view(client, "/tmp/out.csv")
     skill = client.expressions[0]
+    assert 'when(isFile("/tmp/out.csv") deleteFile("/tmp/out.csv"))' in skill
     assert 'errset(maeExportOutputView(?view "Detail" ?fileName "/tmp/out.csv") t)' in skill
-    assert 'unless(isFile("/tmp/out.csv") error(' in skill
+    assert 'unless(vbRun && isFile("/tmp/out.csv") error(' in skill
+    assert skill.index('deleteFile("/tmp/out.csv")') < skill.index("maeExportOutputView(")
 
 
 # -- "done" with failed points ----------------------------------------------
@@ -98,6 +100,18 @@ def test_run_and_wait_check_raises_on_failed_points(tmp_path, monkeypatch) -> No
     with pytest.raises(MaestroPointsFailed, match="1 of 2 points") as info:
         run_and_wait(client, session="s1", check=True, lib="LIB", cell="cell")
     assert info.value.history == "Interactive.3"
+
+
+def test_run_and_wait_check_without_logs_keeps_the_history(tmp_path, monkeypatch) -> None:
+    # Points that never reached Spectre leave no log; the acknowledged
+    # history must still reach the caller.
+    (tmp_path / "cell").mkdir()
+    monkeypatch.setattr(writer, "run_simulation", lambda *a, **k: '"Interactive.4"')
+    monkeypatch.setattr(writer, "_wait_until_done", lambda *a, **k: "done")
+    client = _Client(["t", f'"{tmp_path}"', "nil"])
+    with pytest.raises(RuntimeError, match="no spectre.out") as info:
+        run_and_wait(client, session="s1", check=True, lib="LIB", cell="cell")
+    assert info.value.history == "Interactive.4"
 
 
 def test_run_and_wait_without_check_is_unchanged(monkeypatch) -> None:

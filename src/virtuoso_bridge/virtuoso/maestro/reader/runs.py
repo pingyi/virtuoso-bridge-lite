@@ -25,9 +25,10 @@ from pathlib import Path
 from virtuoso_bridge import VirtuosoClient
 
 from virtuoso_bridge.virtuoso.maestro.writer import _export_output_view_skill
+from virtuoso_bridge.virtuoso.ops import escape_skill_string
 
 from ._parse_skill import _parse_skill_str_list
-from ._skill import _q, _get_test, _unique_remote_wave_path
+from ._skill import _q, _get_test, _session_lib_cell, _unique_remote_wave_path
 from .session import natural_sort_histories
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,8 @@ def read_results(client: VirtuosoClient, session: str,
                   lib: str = "", cell: str = "",
                   history: str = "",
                   *,
-                  include_raw: bool = False) -> dict:
+                  include_raw: bool = False,
+                  compact: bool = False) -> dict:
     """Read simulation results: per-point × per-output values + specs.
 
     Uses Cadence's ``maeExportOutputView ?view "Detail"`` to dump the
@@ -92,6 +94,10 @@ def read_results(client: VirtuosoClient, session: str,
     With ``include_raw=True`` the raw exported CSV text is attached
     under ``"raw_csv"`` for debug / audit.
 
+    ``compact=True`` omits only the redundant top-level ``outputs`` flat
+    list. All points, parameters, per-output values/specs and overall status
+    remain available; no sampling or numeric rounding is performed.
+
     Args:
         session: active session string
         lib: library name (auto-detected if empty)
@@ -99,22 +105,25 @@ def read_results(client: VirtuosoClient, session: str,
         history: explicit history name; otherwise picks the latest
             history that has results.
         include_raw: include raw CSV text under ``"raw_csv"``.
+        compact: omit the legacy flattened duplicate of per-point outputs.
     """
     def q(label, expr):
         return _q(client, label, expr)
 
-    # Auto-detect lib/cell from session env if not provided.
+    # A request sent to a CIW held by a modal dialog waits in its queue and
+    # runs once the dialog closes, whatever state it then finds: an export
+    # queued behind an ASSEMBLER disk-error dialog crashed IC23.1 that way.
+    # Check read-only first and send nothing to a blocked CIW.
+    blocked = _blocking_dialogs(client)
+    if blocked is not None:
+        logger.warning("read_results: CIW is blocked by %s; nothing sent", blocked)
+        return NoResults(f"the CIW is blocked by a dialog ({blocked}); "
+                         "answer it in Virtuoso and read the results again")
+
+    # Auto-detect lib/cell from the session if not provided.
     if not lib or not cell:
-        test = _get_test(client, session)
-        if test:
-            if not lib:
-                r = client.execute_skill(
-                    f'maeGetEnvOption("{test}" ?option "lib" ?session "{session}")')
-                lib = (r.output or "").strip('"')
-            if not cell:
-                r = client.execute_skill(
-                    f'maeGetEnvOption("{test}" ?option "cell" ?session "{session}")')
-                cell = (r.output or "").strip('"')
+        found_lib, found_cell = _session_lib_cell(client, session)
+        lib, cell = lib or found_lib, cell or found_cell
     if not lib or not cell:
         logger.warning(
             "read_results: missing lib/cell (lib=%r cell=%r session=%r); "
@@ -153,22 +162,34 @@ def read_results(client: VirtuosoClient, session: str,
     # ``t``/``nil`` -- so the only reliable success signal is whether
     # the remote CSV materialised.  Let download_file be the arbiter.
     remote_csv = f"/tmp/vb_results_{uuid.uuid4().hex}.csv"
+    esess = escape_skill_string(session)
+    ehistory = escape_skill_string(latest_history)
     export_cmd = _export_output_view_skill(
         remote_csv,
         # No ?testName: it narrows the table to one test, and the first
         # test of the setup may have no points in this history.
-        f'?session "{session}" '
-        f'?historyName "{latest_history}" ?view "Detail"',
+        f'?session "{esess}" '
+        f'?historyName "{ehistory}" ?view "Detail"',
     )
     export = client.execute_skill(export_cmd)
     skill_out = export.output or ""
     export_error = "; ".join(getattr(export, "errors", None) or [])
+    export_metadata = getattr(export, "metadata", None)
+    export_ok = getattr(export, "ok", not bool(export_error))
+    # A timed-out request may still be queued in the CIW: add nothing to it.
+    channel_lost = any(m in export_error.lower() for m in _CHANNEL_LOST_MARKERS) or (
+        isinstance(export_metadata, dict)
+        and (
+            export_metadata.get("outcome") == "unknown"
+            or (bool(export_metadata.get("request_handle")) and not export_ok)
+        )
+    )
 
     local_csv = Path(tempfile.gettempdir()) / f"vb_results_{uuid.uuid4().hex}.csv"
     csv_text = ""
     try:
-        if export_error:
-            raise RuntimeError(export_error)
+        if export_error or channel_lost:
+            raise RuntimeError(export_error or "maeExportOutputView outcome unknown")
         client.download_file(remote_csv, str(local_csv))
         csv_text = local_csv.read_text(encoding="utf-8", errors="replace")
     except Exception as exc:
@@ -185,22 +206,41 @@ def read_results(client: VirtuosoClient, session: str,
             local_csv.unlink()
         except OSError:
             pass
-        # Best-effort remote cleanup.
-        try:
-            client.execute_skill(f'deleteFile("{remote_csv}")')
-        except Exception:
-            pass
+        # Best-effort remote cleanup, not over a channel that just timed out.
+        if not channel_lost:
+            try:
+                client.execute_skill(f'deleteFile("{escape_skill_string(remote_csv)}")')
+            except Exception:
+                pass
 
     raw_overall = q("maeGetOverallSpecStatus", 'maeGetOverallSpecStatus()')
     raw_yield   = q("maeGetOverallYield",
-                    f'maeGetOverallYield("{latest_history}")')
+                    f'maeGetOverallYield("{ehistory}")')
 
-    structured = _parse_detail_csv(csv_text, history=latest_history)
+    structured = _parse_detail_csv(csv_text, history=latest_history, compact=compact)
     structured["overall_spec"]  = _unquote_atom(raw_overall)
     structured["overall_yield"] = _unquote_atom(raw_yield)
     if include_raw:
         structured["raw_csv"] = csv_text
     return structured
+
+
+_CHANNEL_LOST_MARKERS = ("socket timeout", "socket error", "connection refused")
+
+
+def _blocking_dialogs(client) -> str | None:
+    """Titles of dialogs blocking the CIW, from a read-only X11 probe; else None."""
+    dialogs = getattr(client, "dialogs", None)
+    probe = getattr(dialogs, "probe", None)
+    if probe is None:
+        return None
+    try:
+        report = probe(timeout=10)
+    except Exception:
+        return None
+    if report is None or report.status != "blocked":
+        return None
+    return ", ".join(str(d.get("title") or "untitled") for d in report.dialogs) or "a dialog"
 
 
 def _find_latest_history_with_results(client: VirtuosoClient, *,
@@ -209,10 +249,14 @@ def _find_latest_history_with_results(client: VirtuosoClient, *,
     """Scan the results dir newest-first; return the first history
     that successfully opens with at least one result output.  Returns
     ``""`` when none qualify."""
+    elib = escape_skill_string(lib)
+    ecell = escape_skill_string(cell)
+    etest = escape_skill_string(test)
+    esess = escape_skill_string(session)
     r = client.execute_skill(
         f'let((p d) '
-        f'p = ddGetObj("{lib}")~>readPath '
-        f'd = strcat(p "/{cell}/maestro/results/maestro") '
+        f'p = ddGetObj("{elib}")~>readPath '
+        f'd = strcat(p "/{ecell}/maestro/results/maestro") '
         f'if(isDir(d) getDirFiles(d) nil))'
     )
     files = _parse_skill_str_list(r.output or "")
@@ -220,14 +264,15 @@ def _find_latest_history_with_results(client: VirtuosoClient, *,
     # Any test with outputs counts: the first test may not have run in a
     # history that only ran the others.
     tests_outputs = (
-        f'foreach(mapcan vbT maeGetSetup(?typeName "tests" ?session "{session}") '
+        f'foreach(mapcan vbT maeGetSetup(?typeName "tests" ?session "{esess}") '
         f'copy(maeGetResultOutputs(?testName vbT)))'
-        if session else f'maeGetResultOutputs(?testName "{test}")')
+        if session else f'maeGetResultOutputs(?testName "{etest}")')
     # Without ?session the history opens in whichever session is current.
-    session_arg = f' ?session "{session}"' if session else ""
+    session_arg = f' ?session "{esess}"' if session else ""
     for h in reversed(hist_list):
+        eh = escape_skill_string(h)
         r = client.execute_skill(
-            f'when(maeOpenResults(?history "{h}"{session_arg}) '
+            f'when(maeOpenResults(?history "{eh}"{session_arg}) '
             f'  let((outs) '
             f'    outs = {tests_outputs} '
             f'    maeCloseResults() '
@@ -250,15 +295,20 @@ def _find_latest_history_with_results(client: VirtuosoClient, *,
 #
 # A "Parameters: ..." row marks the start of each new point.
 
-def _parse_detail_csv(text: str, *, history: str) -> dict:
+def _parse_detail_csv(text: str, *, history: str, compact: bool = False) -> dict:
     """Parse maeExportOutputView Detail CSV → per-point dict.  Pure."""
     corner_points = _parse_corner_columns(text)
     if corner_points is not None:
-        return _detail_result(corner_points[0], corner_points[1], history)
+        return _detail_result(corner_points[0], corner_points[1], history, compact=compact)
     points: list[dict] = []
     current: dict | None = None
     tests_seen: set[str] = set()
     no_point_detail = False
+    # Column of each field in "Point,..." rows, from their header. A run
+    # whose points never simulated exports "Point,Test,Output,Spec,..."
+    # without the value column; fixed positions would read Spec as value.
+    point_columns = {"Test": 1, "Output": 2, "Nominal": 3, "Spec": 4,
+                     "Weight": 5, "Pass/Fail": 6}
 
     reader = csv.reader(text.splitlines())
     for row in reader:
@@ -286,6 +336,15 @@ def _parse_detail_csv(text: str, *, history: str) -> dict:
         if first in ("", "Point", "Test"):
             if first == "Point":
                 no_point_detail = False
+                names = [c.strip() for c in row]
+                point_columns = {name: names.index(name)
+                                 for name in ("Test", "Output", "Spec", "Weight", "Pass/Fail")
+                                 if name in names}
+                # The value column is the one field that is not a fixed one.
+                value_at = [i for i, name in enumerate(names)
+                            if i and name and name not in _DETAIL_FIXED_COLUMNS]
+                if value_at:
+                    point_columns["Nominal"] = value_at[0]
             continue
         if not first.isdigit():
             if not no_point_detail:
@@ -310,13 +369,19 @@ def _parse_detail_csv(text: str, *, history: str) -> dict:
             }
             continue
         # Data row: point, test, output, nominal, spec, weight, pass_fail
-        if current is None:
-            current = {"point": int(first), "parameters": {}, "outputs": {}}
+        point_num = int(first)
+        if current is None or (point_num != current["point"] and current["outputs"]):
+            current = {"point": point_num, "parameters": {}, "outputs": {}}
             points.append(current)
+        elif not current["outputs"]:
+            current["point"] = point_num
         # Cadence sometimes inserts cells with quoted commas; csv module
         # handles the quoting so columns line up.
-        cols = row + [""] * (7 - len(row))
-        _, test_n, name, value, spec, weight, pass_fail = cols[:7]
+        def field(key: str) -> str:
+            i = point_columns.get(key)
+            return row[i] if i is not None and i < len(row) else ""
+        test_n, name, value = field("Test"), field("Output"), field("Nominal")
+        spec, weight, pass_fail = field("Spec"), field("Weight"), field("Pass/Fail")
         if test_n:
             tests_seen.add(test_n.strip())
         if name.strip():
@@ -327,10 +392,13 @@ def _parse_detail_csv(text: str, *, history: str) -> dict:
                 "pass_fail": pass_fail.strip(),
             }
 
-    return _detail_result(points, tests_seen, history)
+    return _detail_result(points, tests_seen, history, compact=compact)
 
 
-def _detail_result(points: list[dict], tests_seen, history: str) -> dict:
+def _detail_result(points: list[dict], tests_seen, history: str, *, compact: bool = False) -> dict:
+    result = {"history": history, "tests": sorted(tests_seen), "points": points}
+    if compact:
+        return result
     # Back-compat flat list: (test, name, value, spec_status) per point×output.
     flat_outputs: list[dict] = []
     for p in points:
@@ -342,12 +410,8 @@ def _detail_result(points: list[dict], tests_seen, history: str) -> dict:
                 "spec_status": info["pass_fail"],
             })
 
-    return {
-        "history": history,
-        "tests":   sorted(tests_seen),
-        "points":  points,
-        "outputs": flat_outputs,
-    }
+    result["outputs"] = flat_outputs
+    return result
 
 
 # IC23.1 writes the Detail view with one column per point (corner/sweep)::
@@ -371,11 +435,11 @@ def _parse_corner_columns(text: str):
     if header_at is None:
         return None
     header = [c.strip() for c in rows[header_at]]
-    if "Nominal" in header:
-        return None
     columns = [(i, name) for i, name in enumerate(header)
                if name and name not in _DETAIL_FIXED_COLUMNS]
     if not columns:
+        return None
+    if header[:3] == ["Test", "Output", "Nominal"] and len(columns) == 1:
         return None
     fixed = {name: i for i, name in enumerate(header) if name in _DETAIL_FIXED_COLUMNS}
 
@@ -454,7 +518,7 @@ def check_points(client: VirtuosoClient, history: str, *,
           "errors": ["ERROR (SPECTRE-18): ..."]}, ...]
     """
     history = (history or "").strip().strip('"')
-    r = client.execute_skill(f'ddGetObj("{lib}")~>readPath')
+    r = client.execute_skill(f'ddGetObj("{escape_skill_string(lib)}")~>readPath')
     lib_path = (r.output or "").strip().strip('"')
     if not lib_path or lib_path == "nil":
         raise RuntimeError(f"check_points: library {lib!r} not found")
@@ -502,11 +566,18 @@ def _candidate_result_roots(client, first, lib_path, cell, history, tail):
         except OSError:
             data = ""
     else:
-        cmd = (f"grep -a -o {shlex.quote('/[^[:space:]$]*/maestro/results/maestro/' + history)} "
+        # Keep a leading "$VAR" so the check below can drop relative paths.
+        regex = r'(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)?/[^[:space:]$]*/maestro/results/maestro/' + re.escape(history)
+        cmd = (f"grep -a -o -E {shlex.quote(regex)} "
                f"{shlex.quote(rdb)} | sort -u")
         out = runner.run_command(f"sh -c {shlex.quote(cmd)}")
         data = out.stdout if out.returncode == 0 else ""
-    for match in sorted(set(pattern.findall(data))):
+    # A path recorded relative to a variable ("$PROJ/LIB/cell/...") matches
+    # from its first "/" as a bogus absolute path; skip those.
+    relative = re.compile(r"\$\{?\w+\}?$")
+    found = {m.group(1) for m in pattern.finditer(data)
+             if not relative.search(data[max(0, m.start() - 256):m.start()])}
+    for match in sorted(found):
         yield match
 
 
@@ -621,7 +692,8 @@ def export_waveform(
 
     # First maeOpenResults to point asiGetResultsDir at the correct history,
     # then use OCEAN openResults with that path.
-    client.execute_skill(f'maeOpenResults(?history "{history}")')
+    ehistory = escape_skill_string(history)
+    client.execute_skill(f'maeOpenResults(?history "{ehistory}")')
     r = client.execute_skill('asiGetResultsDir(asiGetCurrentSession())')
     results_dir = (r.output or "").strip('"')
     client.execute_skill('maeCloseResults()')
@@ -633,12 +705,13 @@ def export_waveform(
             f"History mismatch: expected {history}, got resultsDir={results_dir}"
         )
 
-    client.execute_skill(f'openResults("{results_dir}")')
-    client.execute_skill(f'selectResults("{analysis}")')
+    eremote = escape_skill_string(remote_path)
+    client.execute_skill(f'openResults("{escape_skill_string(results_dir)}")')
+    client.execute_skill(f'selectResults("{escape_skill_string(analysis)}")')
     client.execute_skill(
         f'ocnPrint({expression}{format_args} ?numSpaces 1 '
-        f'?output "{remote_path}")')
+        f'?output "{eremote}")')
 
     client.download_file(remote_path, local_path)
-    client.execute_skill(f'deleteFile("{remote_path}")')
+    client.execute_skill(f'deleteFile("{eremote}")')
     return local_path

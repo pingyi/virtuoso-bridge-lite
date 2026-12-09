@@ -9,6 +9,17 @@ Use the existing bridge for live Cadence operations. Python runs on the client;
 SKILL runs in the selected Virtuoso process. Local mode needs no SSH.
 Spectre execution is independent of this connection.
 
+## Other skills in this repo
+
+| Work | Skill |
+| --- | --- |
+| Run Spectre from a netlist outside the GUI, parse PSF, run parallel jobs | [spectre](../spectre/SKILL.md) |
+| Clean up and curate a Spectre/SPICE netlist for review or reuse | [netlist](../netlist/SKILL.md) |
+| Optimize, size or sweep design parameters to meet specs | [optimizer](../optimizer/SKILL.md) |
+
+Links are relative to this skill's real directory; resolve a symlinked install
+(`realpath`) before following them.
+
 ## Choose the smallest interface
 
 - One-off SKILL: `virtuoso-bridge eval 'EXPR'`, `eval --stdin`, or `load FILE.il`.
@@ -21,6 +32,9 @@ Keep one-host use simple. Multiple servers/accounts/processes are optional;
 do not require profile inventory or process metadata for ordinary work.
 For GUI-equivalent simulation, preserve the netlist, models, corner and solver
 options and refresh the applicable PDK/CDF callbacks.
+For scalar result consumption, use the optional compact mode in
+[maestro-python-api.md](references/maestro-python-api.md) when the active package
+supports it; this removes duplicate representations, not measurement values.
 
 ## Before a live operation
 
@@ -65,6 +79,12 @@ Before popup-prone operations or timeout recovery, read
 [shared-ciw-dialogs.md](references/shared-ciw-dialogs.md).
 It is the authority for dialog ownership, opt-in guards, request receipts and
 explicitly reviewed informational close.
+
+Maestro runs go through `open_gui_session()` + `run_and_wait()`. The bridge
+refuses `maeOpenSetup` + `maeRunSimulation` in one request and any run while a
+Maestro logging helper is runaway (`VB_MAESTRO_GUARD`, see "Run guard" in
+[simulation-flow.md](references/simulation-flow.md)). A refusal names its
+cause; fix the cause rather than switching the guard off.
 
 When a form setting has no API path to the netlist (e.g. tran Transient
 Noise, the pnoise jitter event), drive the form as a last resort per

@@ -42,6 +42,29 @@ def test_parse_per_corner_columns() -> None:
     assert len(out["outputs"]) == 6
 
 
+IC23_NOMINAL_PLUS_CORNERS_CSV = (
+    ",Parameter,,,,,,Nominal,pn_tt_0p8,pn_ss_0p9\n"
+    ",design_wrapper.lib.scs,,,,,,,tt_pre,ss_pre\n"
+    ",vdd,,,,,,850e-3,800e-3,900e-3\n"
+    "\n"
+    "Test,Output,Spec,Weight,Pass/Fail,Min,Max,Nominal,pn_tt_0p8,pn_ss_0p9\n"
+    "PNOISE,noise,< 1m,,pass,365e-6,528.7e-6,410e-6,456e-6,528.7e-6\n"
+)
+
+
+def test_parse_per_corner_columns_including_nominal() -> None:
+    out = _parse_detail_csv(IC23_NOMINAL_PLUS_CORNERS_CSV, history="Interactive.6")
+    assert out["tests"] == ["PNOISE"]
+    assert [p["corner"] for p in out["points"]] == ["Nominal", "pn_tt_0p8", "pn_ss_0p9"]
+    nom, tt, ss = out["points"]
+    assert nom["parameters"] == {"vdd": "850e-3"}
+    assert tt["parameters"] == {"design_wrapper.lib.scs": "tt_pre", "vdd": "800e-3"}
+    assert nom["outputs"]["noise"]["value"] == "410e-6"
+    assert tt["outputs"]["noise"]["value"] == "456e-6"
+    assert ss["outputs"]["noise"]["value"] == "528.7e-6"
+    assert len(out["outputs"]) == 3
+
+
 class _Client:
     def __init__(self, responses, csv_text="") -> None:
         self._responses = list(responses)
@@ -111,3 +134,16 @@ def test_check_points_without_logs_raises_instead_of_empty(tmp_path) -> None:
     client = _Client([f'"{lib}"', "nil"])
     with pytest.raises(RuntimeError, match="no spectre.out"):
         check_points(client, "Interactive.9", lib="LIB", cell="cell")
+
+
+def test_check_points_ignores_paths_recorded_relative_to_a_variable(tmp_path) -> None:
+    # "$PROJ/LIB/cell/..." must not be read as the absolute "/LIB/cell/...".
+    lib = tmp_path / "lib"
+    results = lib / "cell" / "maestro" / "results" / "maestro"
+    results.mkdir(parents=True)
+    (results / "Interactive.3.rdb").write_bytes(
+        b"SQLite\x00$PROJ/LIB/cell/maestro/results/maestro/Interactive.3\x00")
+    client = _Client([f'"{lib}"', "nil"])
+    with pytest.raises(RuntimeError) as err:
+        check_points(client, "Interactive.3", lib="LIB", cell="cell")
+    assert " /LIB/cell/maestro/" not in str(err.value)
